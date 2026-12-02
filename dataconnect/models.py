@@ -15,6 +15,7 @@ class StudyEnvironment:
     uuid: UUID
     name: str
     oid: str | None = None
+    blinding_required: bool | None = None
 
 
 @dataclass(frozen=True)
