@@ -479,6 +479,56 @@ class TestDryPublishDatasetTransport:
         assert pa.types.is_integer(sent_schema.field("count").type)
         assert pa.types.is_floating(sent_schema.field("score").type)
 
+    def test_int64_column_downcasts_to_int32_when_values_fit(self) -> None:
+        transport = _make_flight_transport()
+        _wire_do_put(transport, _VALID_JSON_RESP)
+
+        df = pd.DataFrame({"count": [1, 2, 3]})
+        transport.dry_publish_dataset(PublishRequest(input_config="{}", data=df))
+
+        sent_schema = transport._client.do_put.call_args[0][1]
+        assert sent_schema.field("count").type == pa.int32()
+
+    def test_nullable_int64_column_downcasts_to_int32_when_values_fit(self) -> None:
+        transport = _make_flight_transport()
+        _wire_do_put(transport, _VALID_JSON_RESP)
+
+        df = pd.DataFrame({"count": pd.Series([1, None, 3], dtype="Int64")})
+        transport.dry_publish_dataset(PublishRequest(input_config="{}", data=df))
+
+        sent_schema = transport._client.do_put.call_args[0][1]
+        assert sent_schema.field("count").type == pa.int32()
+
+    def test_empty_int64_column_stays_int64(self) -> None:
+        transport = _make_flight_transport()
+        _wire_do_put(transport, _VALID_JSON_RESP)
+
+        df = pd.DataFrame({"count": pd.Series([], dtype="int64")})
+        transport.dry_publish_dataset(PublishRequest(input_config="{}", data=df))
+
+        sent_schema = transport._client.do_put.call_args[0][1]
+        assert sent_schema.field("count").type == pa.int64()
+
+    def test_int64_column_stays_int64_when_values_exceed_int32_range(self) -> None:
+        transport = _make_flight_transport()
+        _wire_do_put(transport, _VALID_JSON_RESP)
+
+        df = pd.DataFrame({"count": [1, 2**40]})
+        transport.dry_publish_dataset(PublishRequest(input_config="{}", data=df))
+
+        sent_schema = transport._client.do_put.call_args[0][1]
+        assert sent_schema.field("count").type == pa.int64()
+
+    def test_uint64_column_stays_uint64(self) -> None:
+        transport = _make_flight_transport()
+        _wire_do_put(transport, _VALID_JSON_RESP)
+
+        df = pd.DataFrame({"count": pd.Series([1, 2, 3], dtype="uint64")})
+        transport.dry_publish_dataset(PublishRequest(input_config="{}", data=df))
+
+        sent_schema = transport._client.do_put.call_args[0][1]
+        assert sent_schema.field("count").type == pa.uint64()
+
     # --- writer lifecycle ---
 
     def test_done_writing_is_called_once_on_success(self) -> None:

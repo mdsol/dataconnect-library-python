@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from importlib.metadata import version
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.flight as flight
 
 from dataconnect.transport.arrow_flight.error_handler import extract_error_payload, parse_dataconnect_error
@@ -86,6 +87,53 @@ def _normalize_arrow_type(dtype: pa.DataType) -> pa.DataType:
     if pa.types.is_large_list(dtype):
         return pa.list_(_normalize_arrow_type(dtype.value_type))
     return dtype
+
+
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+
+
+def _can_downcast_int64_to_int32(column: pa.ChunkedArray) -> bool:
+    """Return ``True`` if all non-null int64 values fit in int32 bounds."""
+    if len(column) == 0 or column.null_count == len(column):
+        return False
+
+    try:
+        stats = pc.min_max(column).as_py()
+    except Exception:
+        return False
+
+    minimum = stats.get("min")
+    maximum = stats.get("max")
+
+    if minimum is None and maximum is None:
+        return True
+    if minimum is None or maximum is None:
+        return False
+
+    return _INT32_MIN <= minimum <= maximum <= _INT32_MAX
+
+
+def _normalize_publish_table(table: pa.Table) -> pa.Table:
+    """Normalize publish table schema and safely downcast int64 columns when possible."""
+    changed = False
+    normalized_fields: list[pa.Field] = []
+
+    for field in table.schema:
+        normalized_type = _normalize_arrow_type(field.type)
+
+        if pa.types.is_int64(normalized_type) and _can_downcast_int64_to_int32(table[field.name]):
+            normalized_type = pa.int32()
+
+        if normalized_type != field.type:
+            changed = True
+
+        normalized_fields.append(field.with_type(normalized_type))
+
+    if not changed:
+        return table
+
+    return table.cast(pa.schema(normalized_fields))
 
 
 _TRACE_ID_RESPONSE_HEADER = "x-dataconnect-trace-id"
@@ -361,13 +409,7 @@ class ArrowFlightTransport(Transport):
         descriptor_bytes = publish_request.input_config.encode("utf-8")
         flight_descriptor = flight.FlightDescriptor.for_path(descriptor_bytes)
 
-        arrow_table = pa.Table.from_pandas(publish_request.data, preserve_index=False)
-
-        # pa.Table.from_pandas() widens string→large_string, binary→large_binary,
-        # and list→large_list. Normalize back so the schema matches the server.
-        arrow_table = arrow_table.cast(
-            pa.schema([f.with_type(_normalize_arrow_type(f.type)) for f in arrow_table.schema])
-        )
+        arrow_table = _normalize_publish_table(pa.Table.from_pandas(publish_request.data, preserve_index=False))
 
         try:
             writer, reader = self._client.do_put(flight_descriptor, arrow_table.schema, self._options())
@@ -420,13 +462,7 @@ class ArrowFlightTransport(Transport):
         descriptor_bytes = publish_request.input_config.encode("utf-8")
         flight_descriptor = flight.FlightDescriptor.for_path(descriptor_bytes)
 
-        arrow_table = pa.Table.from_pandas(publish_request.data, preserve_index=False)
-
-        # pa.Table.from_pandas() widens string→large_string, binary→large_binary,
-        # and list→large_list. Normalize back so the schema matches the server.
-        arrow_table = arrow_table.cast(
-            pa.schema([f.with_type(_normalize_arrow_type(f.type)) for f in arrow_table.schema])
-        )
+        arrow_table = _normalize_publish_table(pa.Table.from_pandas(publish_request.data, preserve_index=False))
 
         try:
             writer, reader = self._client.do_put(flight_descriptor, arrow_table.schema, self._options())
