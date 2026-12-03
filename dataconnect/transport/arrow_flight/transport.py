@@ -16,6 +16,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from importlib.metadata import version
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.flight as flight
@@ -78,19 +79,73 @@ def _normalize_arrow_type(dtype: pa.DataType) -> pa.DataType:
 
     * ``large_string``  → ``string``
     * ``large_binary``  → ``binary``
-    * ``large_list<T>`` → ``list<T>``  (applied recursively to the value type)
+    * ``large_list<T>`` → ``list<T>``  (applied recursively to nested value types)
+
+    Nested container types are normalized recursively so that widened types
+    inside ``list``/``struct``/``map``/``fixed_size_list`` are also converted.
     """
     if dtype == pa.large_utf8():
         return pa.utf8()
     if dtype == pa.large_binary():
         return pa.binary()
+    if pa.types.is_list(dtype):
+        return pa.list_(_normalize_arrow_type(dtype.value_type))
     if pa.types.is_large_list(dtype):
         return pa.list_(_normalize_arrow_type(dtype.value_type))
+    if pa.types.is_fixed_size_list(dtype):
+        return pa.list_(_normalize_arrow_type(dtype.value_type), dtype.list_size)
+    if pa.types.is_struct(dtype):
+        normalized_fields = [field.with_type(_normalize_arrow_type(field.type)) for field in dtype]
+        return pa.struct(normalized_fields)
+    if pa.types.is_map(dtype):
+        return pa.map_(
+            _normalize_arrow_type(dtype.key_type),
+            _normalize_arrow_type(dtype.item_type),
+            keys_sorted=dtype.keys_sorted,
+        )
     return dtype
 
 
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
+
+_PANDAS_INTEGER_DTYPE_TO_ARROW: dict[str, pa.DataType] = {
+    "int8": pa.int8(),
+    "int16": pa.int16(),
+    "int32": pa.int32(),
+    "int64": pa.int64(),
+    "Int8": pa.int8(),
+    "Int16": pa.int16(),
+    "Int32": pa.int32(),
+    "Int64": pa.int64(),
+    "uint8": pa.uint8(),
+    "uint16": pa.uint16(),
+    "uint32": pa.uint32(),
+    "uint64": pa.uint64(),
+    "UInt8": pa.uint8(),
+    "UInt16": pa.uint16(),
+    "UInt32": pa.uint32(),
+    "UInt64": pa.uint64(),
+}
+
+
+def _arrow_type_for_publish_series(series: pd.Series) -> pa.DataType:
+    """Infer an Arrow type for publish conversion with stable integer handling.
+
+    Integer dtypes are taken from pandas dtype metadata to avoid version-dependent
+    Arrow inference drift for empty/all-null columns.
+    """
+    mapped_integer_type = _PANDAS_INTEGER_DTYPE_TO_ARROW.get(str(series.dtype))
+    if mapped_integer_type is not None:
+        return mapped_integer_type
+
+    return pa.array(series, from_pandas=True).type
+
+
+def _table_from_pandas_for_publish(dataframe: pd.DataFrame) -> pa.Table:
+    """Build a publish table using an explicit schema derived from pandas dtypes."""
+    schema = pa.schema([pa.field(column, _arrow_type_for_publish_series(dataframe[column])) for column in dataframe.columns])
+    return pa.Table.from_pandas(dataframe, schema=schema, preserve_index=False)
 
 
 def _can_downcast_int64_to_int32(column: pa.ChunkedArray) -> bool:
@@ -100,14 +155,12 @@ def _can_downcast_int64_to_int32(column: pa.ChunkedArray) -> bool:
 
     try:
         stats = pc.min_max(column).as_py()
-    except Exception:
+    except pa.ArrowException:
         return False
 
     minimum = stats.get("min")
     maximum = stats.get("max")
 
-    if minimum is None and maximum is None:
-        return True
     if minimum is None or maximum is None:
         return False
 
@@ -409,7 +462,7 @@ class ArrowFlightTransport(Transport):
         descriptor_bytes = publish_request.input_config.encode("utf-8")
         flight_descriptor = flight.FlightDescriptor.for_path(descriptor_bytes)
 
-        arrow_table = _normalize_publish_table(pa.Table.from_pandas(publish_request.data, preserve_index=False))
+        arrow_table = _normalize_publish_table(_table_from_pandas_for_publish(publish_request.data))
 
         try:
             writer, reader = self._client.do_put(flight_descriptor, arrow_table.schema, self._options())
@@ -462,7 +515,7 @@ class ArrowFlightTransport(Transport):
         descriptor_bytes = publish_request.input_config.encode("utf-8")
         flight_descriptor = flight.FlightDescriptor.for_path(descriptor_bytes)
 
-        arrow_table = _normalize_publish_table(pa.Table.from_pandas(publish_request.data, preserve_index=False))
+        arrow_table = _normalize_publish_table(_table_from_pandas_for_publish(publish_request.data))
 
         try:
             writer, reader = self._client.do_put(flight_descriptor, arrow_table.schema, self._options())

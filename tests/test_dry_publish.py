@@ -128,6 +128,39 @@ class TestNormalizeArrowType:
         result = _normalize_arrow_type(pa.large_list(pa.large_binary()))
         assert result == pa.list_(pa.binary())
 
+    def test_regular_list_recursive_normalization_with_large_binary(self) -> None:
+        result = _normalize_arrow_type(pa.list_(pa.large_binary()))
+        assert result == pa.list_(pa.binary())
+
+    def test_struct_recursive_normalization_of_nested_large_types(self) -> None:
+        dtype = pa.struct(
+            [
+                pa.field("name", pa.large_utf8()),
+                pa.field("blob", pa.large_binary()),
+                pa.field("tags", pa.large_list(pa.large_utf8())),
+            ]
+        )
+
+        result = _normalize_arrow_type(dtype)
+
+        assert result == pa.struct(
+            [
+                pa.field("name", pa.utf8()),
+                pa.field("blob", pa.binary()),
+                pa.field("tags", pa.list_(pa.utf8())),
+            ]
+        )
+
+    def test_fixed_size_list_recursive_normalization(self) -> None:
+        dtype = pa.list_(pa.large_utf8(), 3)
+        result = _normalize_arrow_type(dtype)
+        assert result == pa.list_(pa.utf8(), 3)
+
+    def test_map_recursive_normalization(self) -> None:
+        dtype = pa.map_(pa.large_utf8(), pa.large_binary())
+        result = _normalize_arrow_type(dtype)
+        assert result == pa.map_(pa.utf8(), pa.binary())
+
     def test_regular_utf8_passes_through(self) -> None:
         assert _normalize_arrow_type(pa.utf8()) == pa.utf8()
 
@@ -521,6 +554,26 @@ class TestDryPublishDatasetTransport:
         _wire_do_put(transport, _VALID_JSON_RESP)
 
         df = pd.DataFrame({"count": pd.Series([], dtype="int64")})
+        transport.dry_publish_dataset(PublishRequest(input_config="{}", data=df))
+
+        sent_schema = transport._client.do_put.call_args[0][1]
+        assert sent_schema.field("count").type == pa.int64()
+
+    def test_all_null_nullable_int64_column_stays_int64(self) -> None:
+        transport = _make_flight_transport()
+        _wire_do_put(transport, _VALID_JSON_RESP)
+
+        df = pd.DataFrame({"count": pd.Series([None, None], dtype="Int64")})
+        transport.dry_publish_dataset(PublishRequest(input_config="{}", data=df))
+
+        sent_schema = transport._client.do_put.call_args[0][1]
+        assert sent_schema.field("count").type == pa.int64()
+
+    def test_empty_nullable_int64_column_stays_int64(self) -> None:
+        transport = _make_flight_transport()
+        _wire_do_put(transport, _VALID_JSON_RESP)
+
+        df = pd.DataFrame({"count": pd.Series([], dtype="Int64")})
         transport.dry_publish_dataset(PublishRequest(input_config="{}", data=df))
 
         sent_schema = transport._client.do_put.call_args[0][1]
