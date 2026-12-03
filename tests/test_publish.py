@@ -414,7 +414,7 @@ class TestPublishDatasetTransport:
         assert written_table.column("count").null_count == 1
         assert written_table.column("tag").to_pylist() == ["A", None, "C"]
 
-    def test_empty_int64_column_stays_int64(self) -> None:
+    def test_empty_int64_column_downcasts_to_int32(self) -> None:
         transport = _make_flight_transport()
         _wire_do_put(transport, _VALID_JSON_RESP)
 
@@ -422,17 +422,15 @@ class TestPublishDatasetTransport:
         transport.publish_dataset(PublishRequest(input_config="{}", data=df))
 
         sent_schema = transport._client.do_put.call_args[0][1]
-        assert sent_schema.field("count").type == pa.int64()
+        assert sent_schema.field("count").type == pa.int32()
 
-    def test_int64_column_stays_int64_when_values_exceed_int32_range(self) -> None:
+    def test_int64_column_raises_when_values_exceed_int32_range(self) -> None:
         transport = _make_flight_transport()
         _wire_do_put(transport, _VALID_JSON_RESP)
 
         df = pd.DataFrame({"count": [1, 2**40]})
-        transport.publish_dataset(PublishRequest(input_config="{}", data=df))
-
-        sent_schema = transport._client.do_put.call_args[0][1]
-        assert sent_schema.field("count").type == pa.int64()
+        with pytest.raises(TransportValidationError):
+            transport.publish_dataset(PublishRequest(input_config="{}", data=df))
 
     def test_uint64_column_stays_uint64(self) -> None:
         transport = _make_flight_transport()
@@ -443,6 +441,16 @@ class TestPublishDatasetTransport:
 
         sent_schema = transport._client.do_put.call_args[0][1]
         assert sent_schema.field("count").type == pa.uint64()
+
+    def test_arrow_backed_int64_column_stays_int64(self) -> None:
+        transport = _make_flight_transport()
+        _wire_do_put(transport, _VALID_JSON_RESP)
+
+        df = pd.DataFrame({"count": pd.Series([1, 2, 3], dtype=pd.ArrowDtype(pa.int64()))})
+        transport.publish_dataset(PublishRequest(input_config="{}", data=df))
+
+        sent_schema = transport._client.do_put.call_args[0][1]
+        assert sent_schema.field("count").type == pa.int64()
 
     # --- writer lifecycle ---
 
