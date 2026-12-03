@@ -491,13 +491,30 @@ class TestDryPublishDatasetTransport:
 
     def test_nullable_int64_column_downcasts_to_int32_when_values_fit(self) -> None:
         transport = _make_flight_transport()
-        _wire_do_put(transport, _VALID_JSON_RESP)
+        writer_mock, _ = _wire_do_put(transport, _VALID_JSON_RESP)
 
-        df = pd.DataFrame({"count": pd.Series([1, None, 3], dtype="Int64")})
+        df = pd.DataFrame(
+            {
+                "count": pd.Series([1, None, 3], dtype="Int64"),
+                "tag": ["A", None, "C"],
+            }
+        )
         transport.dry_publish_dataset(PublishRequest(input_config="{}", data=df))
 
         sent_schema = transport._client.do_put.call_args[0][1]
         assert sent_schema.field("count").type == pa.int32()
+
+        written_batches = [call.args[0] for call in writer_mock.write_batch.call_args_list]
+        assert written_batches, "at least one record batch should be written"
+
+        for batch in written_batches:
+            assert batch.schema == sent_schema
+
+        written_table = pa.Table.from_batches(written_batches, schema=sent_schema)
+        assert written_table.num_rows == len(df)
+        assert written_table.column("count").to_pylist() == [1, None, 3]
+        assert written_table.column("count").null_count == 1
+        assert written_table.column("tag").to_pylist() == ["A", None, "C"]
 
     def test_empty_int64_column_stays_int64(self) -> None:
         transport = _make_flight_transport()
