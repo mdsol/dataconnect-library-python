@@ -140,7 +140,9 @@ def _arrow_type_for_publish_series(series: pd.Series) -> pa.DataType:
 
 def _table_from_pandas_for_publish(dataframe: pd.DataFrame) -> pa.Table:
     """Build a publish table using an explicit schema derived from pandas dtypes."""
-    schema = pa.schema([pa.field(column, _arrow_type_for_publish_series(dataframe[column])) for column in dataframe.columns])
+    schema = pa.schema(
+        [pa.field(column, _arrow_type_for_publish_series(dataframe[column])) for column in dataframe.columns]
+    )
     return pa.Table.from_pandas(dataframe, schema=schema, preserve_index=False)
 
 
@@ -459,7 +461,10 @@ class ArrowFlightTransport(Transport):
         descriptor_bytes = publish_request.input_config.encode("utf-8")
         flight_descriptor = flight.FlightDescriptor.for_path(descriptor_bytes)
 
-        arrow_table = _normalize_publish_table(publish_request.data, _table_from_pandas_for_publish(publish_request.data))
+        arrow_table = _normalize_publish_table(
+            publish_request.data,
+            _table_from_pandas_for_publish(publish_request.data),
+        )
 
         try:
             writer, reader = self._client.do_put(flight_descriptor, arrow_table.schema, self._options())
@@ -512,7 +517,10 @@ class ArrowFlightTransport(Transport):
         descriptor_bytes = publish_request.input_config.encode("utf-8")
         flight_descriptor = flight.FlightDescriptor.for_path(descriptor_bytes)
 
-        arrow_table = _normalize_publish_table(publish_request.data, _table_from_pandas_for_publish(publish_request.data))
+        arrow_table = _normalize_publish_table(
+            publish_request.data,
+            _table_from_pandas_for_publish(publish_request.data),
+        )
 
         try:
             writer, reader = self._client.do_put(flight_descriptor, arrow_table.schema, self._options())
