@@ -468,7 +468,7 @@ class TestDryPublishDatasetTransport:
         sent_schema = transport._client.do_put.call_args[0][1]
         assert sent_schema.field("name").type == pa.utf8(), "large_string should have been normalised to string"
 
-    def test_integer_and_float_columns_not_affected_by_normalisation(self) -> None:
+    def test_default_int64_column_sent_as_int32_and_float_unchanged(self) -> None:
         transport = _make_flight_transport()
         _wire_do_put(transport, _VALID_JSON_RESP)
 
@@ -476,8 +476,8 @@ class TestDryPublishDatasetTransport:
         transport.dry_publish_dataset(PublishRequest(input_config="{}", data=df))
 
         sent_schema = transport._client.do_put.call_args[0][1]
-        assert pa.types.is_integer(sent_schema.field("count").type)
-        assert pa.types.is_floating(sent_schema.field("score").type)
+        assert sent_schema.field("count").type == pa.int32()
+        assert sent_schema.field("score").type == pa.float64()
 
     # --- writer lifecycle ---
 
