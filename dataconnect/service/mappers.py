@@ -54,7 +54,12 @@ def resource_to_study(resource: ResourceInfo) -> Study:
         uuid=UUID(data["uuid"]),
         name=data["name"],
         environments=[
-            StudyEnvironment(uuid=UUID(e["uuid"]), name=e["name"], oid=e.get("oid"))
+            StudyEnvironment(
+                uuid=UUID(e["uuid"]),
+                name=e["name"],
+                oid=e.get("oid"),
+                blinding_required=e.get("blinding_required"),
+            )
             for e in data.get("environments", [])
         ],
     )

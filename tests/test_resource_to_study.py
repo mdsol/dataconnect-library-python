@@ -65,3 +65,38 @@ def test_resource_to_study_missing_oid_defaults_to_none() -> None:
     study = resource_to_study(resource)
 
     assert study.environments[0].oid is None
+
+
+def test_resource_to_study_exposes_environment_blinding_required() -> None:
+    resource = _resource(
+        {
+            "uuid": "12345678-1234-1234-1234-123456789abc",
+            "name": "Study A",
+            "environments": [
+                {"uuid": "11111111-1111-1111-1111-111111111111", "name": "Production", "blinding_required": True},
+                {"uuid": "22222222-2222-2222-2222-222222222222", "name": "Dev", "blinding_required": False},
+            ],
+        }
+    )
+
+    study = resource_to_study(resource)
+
+    # Each environment tracks its own flag.
+    assert study.environments[0].blinding_required is True
+    assert study.environments[1].blinding_required is False
+
+
+def test_resource_to_study_missing_blinding_required_defaults_to_none() -> None:
+    """Payloads without 'blinding_required' must parse, with None meaning 'unknown'."""
+    resource = _resource(
+        {
+            "uuid": "12345678-1234-1234-1234-123456789abc",
+            "name": "Study A",
+            "environments": [{"uuid": "11111111-1111-1111-1111-111111111111", "name": "Production", "oid": "prod"}],
+        }
+    )
+
+    study = resource_to_study(resource)
+
+    assert study.environments[0].blinding_required is None
+    assert study.environments[0].oid == "prod"

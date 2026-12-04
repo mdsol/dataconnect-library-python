@@ -131,7 +131,7 @@ Retrieves a list of studies where the user has permission to manage custom code 
 | search_study_name | str or None | Optional. The approximate name of the study |
 
 #### Output
-Returns a list containing `total_records` (total studies available) and a `studies` array. Each study includes `name`, `uuid`, and an environments array. Each environment includes `name`, `uuid`, and `oid` — the upstream study environment OID.
+Returns a list containing `total_records` (total studies available) and a `studies` array. Each study includes `name`, `uuid`, and an environments array. Each environment includes `name`, `uuid`, `oid` (the upstream study environment OID), and `blinding_required` (`True` if the environment requires blinding, `False` if it does not, or `None` if the server did not report it — treat `None` as unknown, not as "not blinded").
 
 ---
 
