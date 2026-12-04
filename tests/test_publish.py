@@ -22,8 +22,8 @@ from dataconnect.client import DataConnectClient
 from dataconnect.exceptions import ValidationError
 from dataconnect.models import DryPublishResult, PublishResult, ResultMetadata
 from dataconnect.service.default import DefaultDataConnectService
-from dataconnect.service.mappers import publish_response_to_domain
-from dataconnect.transport.arrow_flight.transport import ArrowFlightTransport
+from dataconnect.service.mappers import publish_response_to_domain, resource_to_fetched_data
+from dataconnect.transport.arrow_flight.transport import ArrowFlightTransport, _to_publish_table
 from dataconnect.transport.base import Transport
 from dataconnect.transport.errors import TransportValidationError
 from dataconnect.transport.models import (
@@ -300,6 +300,88 @@ class TestPublishService:
 
 
 # ---------------------------------------------------------------------------
+# _to_publish_table
+# ---------------------------------------------------------------------------
+
+
+def _ipc_data_table(table: pa.Table) -> DataTable:
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    return DataTable(schema_bytes=table.schema.serialize().to_pybytes(), ipc_bytes=sink.getvalue().to_pybytes())
+
+
+class TestToPublishTable:
+    """pandas' default int64 columns are published as Int (int32); Arrow-backed
+    columns keep their width; int32 overflow is rejected instead of silently
+    published as Long."""
+
+    @pytest.mark.parametrize(
+        "series",
+        [
+            pd.Series([1, 2, 3]),
+            pd.Series([1, None, 3], dtype="Int64"),
+            pd.Series([None, None], dtype="Int64"),
+            pd.Series([], dtype="int64"),
+        ],
+        ids=["numpy-int64", "nullable-Int64", "all-null-Int64", "empty-int64"],
+    )
+    def test_default_int64_becomes_int32_preserving_values(self, series: pd.Series) -> None:
+        table = _to_publish_table(pd.DataFrame({"c": series}))
+
+        assert table.schema.field("c").type == pa.int32()
+        assert table.column("c").to_pylist() == [None if pd.isna(v) else int(v) for v in series]
+
+    def test_int32_bounds_are_accepted(self) -> None:
+        table = _to_publish_table(pd.DataFrame({"c": [2**31 - 1, -(2**31)]}))
+
+        assert table.column("c").to_pylist() == [2**31 - 1, -(2**31)]
+
+    def test_value_outside_int32_raises_with_column_details(self) -> None:
+        df = pd.DataFrame({"ok": [1], "big": [2**31], "small": [-(2**31) - 1]})
+
+        with pytest.raises(TransportValidationError) as exc_info:
+            _to_publish_table(df)
+
+        assert exc_info.value.error_code == "VAL_009"
+        assert [d.field for d in exc_info.value.details or []] == ["big", "small"]
+
+    @pytest.mark.parametrize(
+        ("dtype", "expected"),
+        [
+            (pd.ArrowDtype(pa.int64()), pa.int64()),
+            (pd.ArrowDtype(pa.int32()), pa.int32()),
+            ("int32", pa.int32()),
+        ],
+        ids=["int64[pyarrow]", "int32[pyarrow]", "numpy-int32"],
+    )
+    def test_explicit_widths_are_preserved(self, dtype: object, expected: pa.DataType) -> None:
+        table = _to_publish_table(pd.DataFrame({"c": pd.Series([1, 2**31 - 1], dtype=dtype)}))
+
+        assert table.schema.field("c").type == expected
+
+    def test_arrow_backed_int64_allows_long_values(self) -> None:
+        table = _to_publish_table(pd.DataFrame({"c": pd.Series([2**40], dtype=pd.ArrowDtype(pa.int64()))}))
+
+        assert table.schema.field("c").type == pa.int64()
+        assert table.column("c").to_pylist() == [2**40]
+
+    def test_non_string_column_names_are_supported(self) -> None:
+        table = _to_publish_table(pd.DataFrame({0: [1], 1: ["a"]}))
+
+        assert table.schema == pa.schema([pa.field("0", pa.int32()), pa.field("1", pa.utf8())])
+
+    def test_fetched_int_and_long_columns_round_trip_unchanged(self) -> None:
+        source = pa.table({"int_col": pa.array([1, None], pa.int32()), "long_col": pa.array([1, 2**40], pa.int64())})
+        fetched = resource_to_fetched_data(_ipc_data_table(source))
+
+        table = _to_publish_table(fetched)
+
+        assert table.schema.field("int_col").type == pa.int32()
+        assert table.schema.field("long_col").type == pa.int64()
+
+
+# ---------------------------------------------------------------------------
 # ArrowFlightTransport.publish_dataset
 # ---------------------------------------------------------------------------
 
@@ -366,7 +448,7 @@ class TestPublishDatasetTransport:
         sent_schema = transport._client.do_put.call_args[0][1]
         assert sent_schema.field("name").type == pa.utf8(), "large_string should have been normalised to string"
 
-    def test_integer_and_float_columns_not_affected_by_normalisation(self) -> None:
+    def test_default_int64_column_sent_as_int32_and_float_unchanged(self) -> None:
         transport = _make_flight_transport()
         _wire_do_put(transport, _VALID_JSON_RESP)
 
@@ -374,8 +456,18 @@ class TestPublishDatasetTransport:
         transport.publish_dataset(PublishRequest(input_config="{}", data=df))
 
         sent_schema = transport._client.do_put.call_args[0][1]
-        assert pa.types.is_integer(sent_schema.field("count").type)
-        assert pa.types.is_floating(sent_schema.field("score").type)
+        assert sent_schema.field("count").type == pa.int32()
+        assert sent_schema.field("score").type == pa.float64()
+
+    def test_int_overflow_raises_before_sending(self) -> None:
+        transport = _make_flight_transport()
+        _wire_do_put(transport, _VALID_JSON_RESP)
+
+        df = pd.DataFrame({"count": [1, 2**31]})
+        with pytest.raises(TransportValidationError):
+            transport.publish_dataset(PublishRequest(input_config="{}", data=df))
+
+        transport._client.do_put.assert_not_called()
 
     # --- writer lifecycle ---
 
