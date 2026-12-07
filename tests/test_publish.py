@@ -11,6 +11,7 @@ Covers:
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 from uuid import UUID
 
@@ -311,60 +312,93 @@ def _ipc_data_table(table: pa.Table) -> DataTable:
     return DataTable(schema_bytes=table.schema.serialize().to_pybytes(), ipc_bytes=sink.getvalue().to_pybytes())
 
 
+def _integer_dtype_cases() -> Iterator[object]:
+    """Every pandas integer dtype family x width x signedness, with the Arrow type it is published as."""
+    for signed in (True, False):
+        for bits in (8, 16, 32, 64):
+            arrow_type = getattr(pa, f"{'' if signed else 'u'}int{bits}")()
+            numpy_dtype = f"{'' if signed else 'u'}int{bits}"
+            nullable_dtype = f"{'' if signed else 'U'}Int{bits}"
+            # Only numpy int64 is narrowed: it is what pandas infers for plain Python ints.
+            numpy_expected = pa.int32() if numpy_dtype == "int64" else arrow_type
+            yield pytest.param(numpy_dtype, numpy_expected, id=f"numpy-{numpy_dtype}")
+            yield pytest.param(nullable_dtype, arrow_type, id=f"nullable-{nullable_dtype}")
+            yield pytest.param(pd.ArrowDtype(arrow_type), arrow_type, id=f"{numpy_dtype}[pyarrow]")
+
+
 class TestToPublishTable:
-    """pandas' default int64 columns are published as Int (int32); Arrow-backed
-    columns keep their width; int32 overflow is rejected instead of silently
-    published as Long."""
+    """pandas' inferred int64 columns are published as Int (int32) when their
+    values fit and as Long otherwise; explicitly chosen dtypes keep their width."""
 
     @pytest.mark.parametrize(
         "series",
         [
             pd.Series([1, 2, 3]),
-            pd.Series([1, None, 3], dtype="Int64"),
-            pd.Series([None, None], dtype="Int64"),
+            pd.Series([1, 2, 3], dtype=object),
             pd.Series([], dtype="int64"),
         ],
-        ids=["numpy-int64", "nullable-Int64", "all-null-Int64", "empty-int64"],
+        ids=["inferred-int64", "object-ints", "empty-int64"],
     )
     def test_default_int64_becomes_int32_preserving_values(self, series: pd.Series) -> None:
         table = _to_publish_table(pd.DataFrame({"c": series}))
 
         assert table.schema.field("c").type == pa.int32()
-        assert table.column("c").to_pylist() == [None if pd.isna(v) else int(v) for v in series]
+        assert table.column("c").to_pylist() == [int(v) for v in series]
 
     def test_int32_bounds_are_accepted(self) -> None:
         table = _to_publish_table(pd.DataFrame({"c": [2**31 - 1, -(2**31)]}))
 
         assert table.column("c").to_pylist() == [2**31 - 1, -(2**31)]
 
-    def test_value_outside_int32_raises_with_column_details(self) -> None:
-        df = pd.DataFrame({"ok": [1], "big": [2**31], "small": [-(2**31) - 1]})
-
-        with pytest.raises(TransportValidationError) as exc_info:
-            _to_publish_table(df)
-
-        assert exc_info.value.error_code == "VAL_009"
-        assert [d.field for d in exc_info.value.details or []] == ["big", "small"]
-
     @pytest.mark.parametrize(
-        ("dtype", "expected"),
+        "series",
         [
-            (pd.ArrowDtype(pa.int64()), pa.int64()),
-            (pd.ArrowDtype(pa.int32()), pa.int32()),
-            ("int32", pa.int32()),
+            pd.Series([1, 2**31]),
+            pd.Series([-(2**31) - 1, 1]),
+            pd.Series([2**40], dtype=object),
         ],
-        ids=["int64[pyarrow]", "int32[pyarrow]", "numpy-int32"],
+        ids=["above-int32", "below-int32", "object-ints"],
     )
-    def test_explicit_widths_are_preserved(self, dtype: object, expected: pa.DataType) -> None:
-        table = _to_publish_table(pd.DataFrame({"c": pd.Series([1, 2**31 - 1], dtype=dtype)}))
-
-        assert table.schema.field("c").type == expected
-
-    def test_arrow_backed_int64_allows_long_values(self) -> None:
-        table = _to_publish_table(pd.DataFrame({"c": pd.Series([2**40], dtype=pd.ArrowDtype(pa.int64()))}))
+    def test_inferred_int64_outside_int32_is_published_as_long(self, series: pd.Series) -> None:
+        table = _to_publish_table(pd.DataFrame({"c": series}))
 
         assert table.schema.field("c").type == pa.int64()
-        assert table.column("c").to_pylist() == [2**40]
+        assert table.column("c").to_pylist() == list(series)
+
+    def test_each_integer_column_is_sized_independently(self) -> None:
+        big = 292193912391233
+        df = pd.DataFrame(
+            {
+                "inferred_int": [23, 33],
+                "explicit_Int64_small": pd.Series([23, 41], dtype="Int64"),
+                "explicit_Int64_big": pd.Series([big, big], dtype="Int64"),
+                "inferred_big": [big, big],
+            }
+        )
+
+        table = _to_publish_table(df)
+
+        assert [f.type for f in table.schema] == [pa.int32(), pa.int64(), pa.int64(), pa.int64()]
+        assert table.column("inferred_big").to_pylist() == [big, big]
+
+    @pytest.mark.parametrize(("dtype", "expected"), list(_integer_dtype_cases()))
+    def test_integer_dtype_width_matrix(self, dtype: object, expected: pa.DataType) -> None:
+        series = pd.Series([0, 1], dtype=dtype)
+        table = _to_publish_table(pd.DataFrame({"c": series}))
+
+        assert table.schema.field("c").type == expected
+        assert table.column("c").to_pylist() == [0, 1]
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [pd.ArrowDtype(pa.int64()), "Int64"],
+        ids=["int64[pyarrow]", "nullable-Int64"],
+    )
+    def test_explicit_int64_allows_long_values(self, dtype: object) -> None:
+        table = _to_publish_table(pd.DataFrame({"c": pd.Series([2**40, None], dtype=dtype)}))
+
+        assert table.schema.field("c").type == pa.int64()
+        assert table.column("c").to_pylist() == [2**40, None]
 
     def test_non_string_column_names_are_supported(self) -> None:
         table = _to_publish_table(pd.DataFrame({0: [1], 1: ["a"]}))
@@ -459,15 +493,15 @@ class TestPublishDatasetTransport:
         assert sent_schema.field("count").type == pa.int32()
         assert sent_schema.field("score").type == pa.float64()
 
-    def test_int_overflow_raises_before_sending(self) -> None:
+    def test_int_overflow_column_sent_as_long(self) -> None:
         transport = _make_flight_transport()
         _wire_do_put(transport, _VALID_JSON_RESP)
 
         df = pd.DataFrame({"count": [1, 2**31]})
-        with pytest.raises(TransportValidationError):
-            transport.publish_dataset(PublishRequest(input_config="{}", data=df))
+        transport.publish_dataset(PublishRequest(input_config="{}", data=df))
 
-        transport._client.do_put.assert_not_called()
+        sent_schema = transport._client.do_put.call_args[0][1]
+        assert sent_schema.field("count").type == pa.int64()
 
     # --- writer lifecycle ---
 

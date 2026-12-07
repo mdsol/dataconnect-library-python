@@ -22,7 +22,7 @@ import pyarrow.flight as flight
 
 from dataconnect.transport.arrow_flight.error_handler import extract_error_payload, parse_dataconnect_error
 from dataconnect.transport.base import Transport
-from dataconnect.transport.errors import ErrorDetail, TransportValidationError
+from dataconnect.transport.errors import TransportValidationError
 from dataconnect.transport.models import (
     DataRef,
     DatasetTicket,
@@ -92,53 +92,34 @@ def _normalize_arrow_type(dtype: pa.DataType) -> pa.DataType:
 def _to_publish_table(df: pd.DataFrame) -> pa.Table:
     """Convert a publish ``DataFrame`` into the Arrow table sent to the server.
 
-    In addition to :func:`_normalize_arrow_type`, pandas' default integer dtypes
-    (numpy ``int64`` and nullable ``Int64``) are sent as ``int32`` because pandas
-    has no narrower default, so plain Python integers would otherwise always be
-    published as Long. Arrow-backed columns (``pd.ArrowDtype``, as returned by
-    ``fetch_data``) keep their exact width.
-
-    Raises:
-        TransportValidationError: If a default ``int64`` column holds values
-            outside the ``int32`` range.
+    In addition to :func:`_normalize_arrow_type`, numpy ``int64`` columns (the
+    dtype pandas infers for plain Python integers) are sent as ``int32`` when
+    every value fits, because pandas has no narrower default and plain Python
+    integers would otherwise always be published as Long. Columns with values
+    outside the ``int32`` range stay ``int64`` (Long). Explicitly chosen
+    extension dtypes, such as nullable ``Int64`` or ``pd.ArrowDtype`` (as
+    returned by ``fetch_data``), keep their exact width.
     """
     table = pa.Table.from_pandas(df, preserve_index=False)
 
     fields: list[pa.Field] = []
     columns: list[pa.ChunkedArray] = []
-    overflow: list[ErrorDetail] = []
 
     # Pair by position: from_pandas stringifies column names, so df[field.name] fails for non-str names.
     for field, column, (_, series) in zip(table.schema, table.columns, df.items(), strict=True):
         target = _normalize_arrow_type(field.type)
-        if pa.types.is_int64(target) and not isinstance(series.dtype, pd.ArrowDtype):
-            target = pa.int32()
-
         if target != field.type:
+            column = column.cast(target)
+
+        if pa.types.is_int64(target) and not isinstance(series.dtype, pd.api.extensions.ExtensionDtype):
             try:
-                column = column.cast(target)
+                column = column.cast(pa.int32())
+                target = pa.int32()
             except pa.ArrowInvalid:
-                overflow.append(
-                    ErrorDetail(
-                        field=field.name,
-                        message="Integer values are outside the Int range.",
-                        expected=f"values between {-(2**31)} and {2**31 - 1}",
-                    )
-                )
+                pass  # Values exceed the Int range: publish as Long.
 
         fields.append(field.with_type(target))
         columns.append(column)
-
-    if overflow:
-        raise TransportValidationError(
-            error_code="VAL_009",
-            message=(
-                "Unsupported data types: integer columns exceed the Int range. "
-                "To publish them as Long, convert them with df[column].astype('int64[pyarrow]')."
-            ),
-            timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            details=overflow,
-        )
 
     return pa.Table.from_arrays(columns, schema=pa.schema(fields))
 
