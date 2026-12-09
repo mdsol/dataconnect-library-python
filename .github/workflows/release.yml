@@ -9,6 +9,11 @@ on:
         description: 'Version to release (leave empty for auto from pyproject.toml)'
         required: false
         default: ''
+      is_wip:
+        description: 'Mark as WIP release'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.event.pull_request.number || github.ref }}-release
@@ -42,12 +47,19 @@ jobs:
 
       - name: Get package info
         id: pkg-info
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          IS_WIP: ${{ github.event.inputs.is_wip }}
         run: |
-          PKG_VERSION=$(grep '^version' pyproject.toml | head -1 | awk -F'"' '{print $2}')
+          PKG_VERSION="${INPUT_VERSION:-$(grep '^version' pyproject.toml | head -1 | awk -F'"' '{print $2}')}"
           PKG_NAME=$(grep '^name' pyproject.toml | head -1 | awk -F'"' '{print $2}')
-          echo "version=$PKG_VERSION" >> $GITHUB_OUTPUT
+          VERSION="$PKG_VERSION"
+          if [ "$IS_WIP" = "true" ]; then
+            VERSION="${PKG_VERSION}-WIP"
+          fi
           echo "name=$PKG_NAME" >> $GITHUB_OUTPUT
-          echo "Package: $PKG_NAME, Version: $PKG_VERSION"
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Package: $PKG_NAME, Version: $VERSION"
 
       - name: Check existing tag
         id: check_tag
@@ -156,12 +168,12 @@ jobs:
         if: steps.check_tag.outputs.tag_exists != 'true'
         uses: ncipollo/release-action@v1
         with:
-          name: "Release ${{ steps.pkg-info.outputs.version }}"
+          name: "v${{ steps.pkg-info.outputs.version }}"
           tag: "v${{ steps.pkg-info.outputs.version }}"
           commit: ${{ github.sha }}
           artifacts: "dist/*"
           bodyFile: .github/release-notes.md
           token: ${{ secrets.GITHUB_TOKEN }}
           draft: false
-          prerelease: ${{ contains(steps.pkg-info.outputs.version, 'rc') || contains(steps.pkg-info.outputs.version, 'b') || contains(steps.pkg-info.outputs.version, 'a') }}
+          prerelease: ${{ contains(steps.pkg-info.outputs.version, 'rc') || contains(steps.pkg-info.outputs.version, 'b') || contains(steps.pkg-info.outputs.version, 'a') || contains(steps.pkg-info.outputs.version, '-WIP') }}
           skipIfReleaseExists: true
