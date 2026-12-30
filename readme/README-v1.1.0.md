@@ -80,7 +80,7 @@ To use this library, you must have a valid iMedidata account and access to requi
 * **Management Permissions:** Only **Project Owners** (as designated in the UI) can add or remove collaborators.
 
 * **Blinding/Unblinding:**
-  * **Note:** This feature is currently in a limited release and is being enabled on an individual, client-by-client basis and is ONLY enabled in Innovate for new studies.
+  * **Note:** This feature is currently in a limited release and is being enabled on an individual, client-by-client basis.
   * Integrates blinding and masking controls directly into Data Connect R and Python libraries, restricting unblinding datasets, fields, or masking values based on the user’s provisioning role.
   * Restricts custom code projects and custom transformed datasets for blinded users when a source dataset consisting of unblinding or masked data is used during a publish operation.
   * `datasets()` includes a `blinding_status` property to indicate whether a dataset is `UNBLINDING`, `NOT_UNBLINDING`, or `PARTIALLY_UNBLINDING`.
